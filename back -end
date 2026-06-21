@@ -1,0 +1,145 @@
+const express = require("express");
+const mongoose = require("mongoose");
+const cors = require("cors");
+const axios = require("axios");
+require("dotenv").config();
+
+const app = express();
+app.use(express.json());
+app.use(cors());
+
+/* =======================
+   DATABASE CONNECTION
+======================= */
+mongoose.connect(process.env.MONGO_URL);
+
+/* =======================
+   MODELS
+======================= */
+const Booking = mongoose.model("Booking", {
+  name: String,
+  email: String,
+  phone: String,
+  package: String,
+  amount: Number,
+  status: { type: String, default: "Pending Payment" },
+  createdAt: { type: Date, default: Date.now }
+});
+
+const Enquiry = mongoose.model("Enquiry", {
+  name: String,
+  email: String,
+  message: String,
+  createdAt: { type: Date, default: Date.now }
+});
+
+/* =======================
+   MPESA FUNCTIONS
+======================= */
+function timestamp() {
+  return new Date().toISOString().replace(/[-T:.Z]/g, "").slice(0, 14);
+}
+
+async function getToken() {
+  const auth = Buffer.from(
+    `${process.env.MPESA_CONSUMER_KEY}:${process.env.MPESA_CONSUMER_SECRET}`
+  ).toString("base64");
+
+  const res = await axios.get(
+    "https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials",
+    { headers: { Authorization: `Basic ${auth}` } }
+  );
+
+  return res.data.access_token;
+}
+
+async function stkPush(phone, amount) {
+  const token = await getToken();
+  const time = timestamp();
+
+  const password = Buffer.from(
+    process.env.MPESA_SHORTCODE + process.env.MPESA_PASSKEY + time
+  ).toString("base64");
+
+  const payload = {
+    BusinessShortCode: process.env.MPESA_SHORTCODE,
+    Password: password,
+    Timestamp: time,
+    TransactionType: "CustomerPayBillOnline",
+    Amount: amount,
+    PartyA: phone,
+    PartyB: process.env.MPESA_SHORTCODE,
+    PhoneNumber: phone,
+    CallBackURL: process.env.CALLBACK_URL,
+    AccountReference: "Tabasamu Tours",
+    TransactionDesc: "Safari Booking"
+  };
+
+  const res = await axios.post(
+    "https://sandbox.safaricom.co.ke/mpesa/stkpush/v1/processrequest",
+    payload,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+
+  return res.data;
+}
+
+/* =======================
+   AUTH (SIMPLE ADMIN)
+======================= */
+const ADMIN = {
+  username: "admin",
+  password: "admin123"
+};
+
+/* =======================
+   ROUTES
+======================= */
+
+// LOGIN
+app.post("/login", (req, res) => {
+  if (
+    req.body.username === ADMIN.username &&
+    req.body.password === ADMIN.password
+  ) {
+    return res.json({ success: true });
+  }
+  res.json({ success: false });
+});
+
+// ENQUIRY
+app.post("/enquiry", async (req, res) => {
+  await Enquiry.create(req.body);
+  res.json({ success: true });
+});
+
+app.get("/enquiries", async (req, res) => {
+  res.json(await Enquiry.find());
+});
+
+// BOOKING + MPESA
+app.post("/book", async (req, res) => {
+  const booking = await Booking.create(req.body);
+  const payment = await stkPush(req.body.phone, req.body.amount);
+
+  res.json({ booking, payment });
+});
+
+app.get("/bookings", async (req, res) => {
+  res.json(await Booking.find());
+});
+
+/* =======================
+   CALLBACK
+======================= */
+app.post("/mpesa/callback", (req, res) => {
+  console.log("MPESA CALLBACK:", req.body);
+  res.sendStatus(200);
+});
+
+/* =======================
+   START SERVER
+======================= */
+app.listen(process.env.PORT || 3000, () =>
+  console.log("SaaS Running")
+);
